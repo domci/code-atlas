@@ -1,7 +1,7 @@
 import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import { duplicates, hotspots, incoming, LIMITS, nameText, testFile, unused, wrappers, type Unit } from "./analyze";
-import { countIdentifiers, declaredNames, externalCalls, fingerprint, implicitUses } from "./fingerprint";
+import { countIdentifiers, declaredNames, externalCalls, fingerprint, implicitUses, importAliases } from "./fingerprint";
 import { loadGraph, type Edge, type Sym } from "./graph";
 import { dbPath, open, vectorCache, writeScan } from "./store";
 
@@ -24,7 +24,7 @@ export async function scan(repo: string, opts: { embed: boolean }) {
   const namespaced = await namespaceTargets(repo, tracked);
   log(`namespace-imported files: ${namespaced.size}`);
   const packageOf = await packageRoots(repo);
-  const files = new Map<string, { lines: string[]; implicit: ReturnType<typeof implicitUses>; declared?: Set<string> } | null>();
+  const files = new Map<string, { lines: string[]; implicit: ReturnType<typeof implicitUses>; declared?: Set<string>; aliases?: Map<string, string> } | null>();
   const units: Unit[] = [];
   for (const s of symbols) {
     if (!files.has(s.file)) {
@@ -38,7 +38,10 @@ export async function scan(repo: string, opts: { embed: boolean }) {
       u.code = file.lines.slice(s.start - 1, s.end).join("\n");
       u.implicitUse = file.implicit(s.name, s.start) || (namespaced.has(s.file) && (s.exported || /^\s*export\b/.test(u.code)));
       if (u.lines >= 3) u.fp = fingerprint(u.code, s.name, s.file);
-      if (u.fp && u.lines <= LIMITS.adapterMaxLines) u.calls = externalCalls(u.code, (file.declared ??= declaredNames(file.lines.join("\n"), s.file)), s.file);
+      if (u.fp && u.lines <= LIMITS.adapterMaxLines) {
+        const aliases = (file.aliases ??= importAliases(file.lines.join("\n"), s.file));
+        u.calls = externalCalls(u.code, (file.declared ??= declaredNames(file.lines.join("\n"), s.file)), s.file).map((c) => aliases.get(c) ?? c);
+      }
     }
     units.push(u);
   }

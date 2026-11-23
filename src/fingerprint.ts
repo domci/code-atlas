@@ -189,6 +189,16 @@ export function externalCalls(code: string, declared: Set<string>, file?: string
   return [...out];
 }
 
+/** `import { a as b }`: local name b to imported name a, so one symbol under two aliases is one callee. */
+export function importAliases(code: string, file?: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const st of parse(code, file).statements) {
+    const named = ts.isImportDeclaration(st) ? st.importClause?.namedBindings : undefined;
+    if (named && ts.isNamedImports(named)) for (const e of named.elements) if (e.propertyName) out.set(e.name.text, e.propertyName.text);
+  }
+  return out;
+}
+
 const LOOKUPS = new Set(["get", "has", "test", "exec", "includes", "match"]);
 
 /** `foo` or `a.b.c`: a plain name, not a call on a literal, a `new` object or another call. */

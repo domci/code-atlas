@@ -244,3 +244,22 @@ test("unused skips methods of object literals and interfaces, not of plain class
   const dead = unit("helper() {\n  return 1;\n}", { name: "helper", kind: "Method", file: "src/p.ts", start: 2, end: 4 });
   expect(unused([objMethod, plain, dead], [], new Map([["Plain", 2]])).map((f) => f.ids[0])).toEqual([dead.id]);
 });
+
+test("adapters copied together with the helpers they call are copies again", async () => {
+  const declared = new Set(["requireScope"]);
+  const wrap = (name: string, callee: string) => {
+    const code = `export async function ${name}(id: string, input: unknown): Promise<Result> {
+  const { scope, rights } = await requireScope(id);
+  return ${callee}(getDb(), scope, rights, id, input);
+}`;
+    return unit(code, { name, calls: externalCalls(code, declared) });
+  };
+  const found = await kinds([wrap("editAction", "editRows"), wrap("editCopyAction", "editRowsCopy"), unit(body("editRows")), unit(body("editRowsCopy"))]);
+  expect(found).toEqual(["duplicate-exact", "duplicate-renamed"]);
+  // A pass-through with its own logic is not an adapter.
+  const branchy = (name: string, callee: string) => {
+    const code = `export async function ${name}(id: string, input: unknown) {\n  const s = await requireScope(id);\n  return s.ok ? ${callee}(getDb(), s, id, input) : null;\n}`;
+    return unit(code, { name, calls: externalCalls(code, declared) });
+  };
+  expect(await kinds([branchy("editAction", "editRows"), branchy("pickAction", "pickRate")])).toEqual(["duplicate-renamed"]);
+});

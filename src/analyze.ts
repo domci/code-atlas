@@ -47,15 +47,16 @@ export async function duplicates(units: Unit[], edges: Edge[] = []): Promise<{ p
   const pairs: Pair[] = [];
   const seen = new Set<string>();
   const uses = new Set(edges.map((e) => `${e.src}>${e.dst}`));
+  const held: [Unit, Unit, Pair][] = [];
   const add = (a: Unit, b: Unit, kind: DupKind, score: number) => {
     if (a.id === b.id || contains(a, b) || contains(b, a)) return;
     // A function and the one it calls share name and shape: a wrapper and its target, not a copy.
     if (uses.has(`${a.id}>${b.id}`) || uses.has(`${b.id}>${a.id}`)) return;
-    if (adapters(a, b)) return;
     const key = a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`;
     if (seen.has(key)) return;
     seen.add(key);
-    pairs.push({ a: a.id, b: b.id, kind, score });
+    if (adapters(a, b)) held.push([a, b, { a: a.id, b: b.id, kind, score }]);
+    else pairs.push({ a: a.id, b: b.id, kind, score });
   };
 
   for (const [field, kind] of [["exact", "exact"], ["shape", "renamed"]] as const) {
@@ -87,6 +88,14 @@ export async function duplicates(units: Unit[], edges: Edge[] = []): Promise<{ p
       && dot(a.nameVec, b.nameVec) >= LIMITS.sameNameCos) {
       add(a, b, "meaning", s);
     }
+  }
+
+  // Adapters stay apart only while their callees are not copies of each other: a wrapper copied together
+  // with the helper it calls (A→B, a()→b()) is a copy.
+  const nameOf = new Map(pool.map((u) => [u.id, u.name]));
+  const copiedNames = new Set(pairs.flatMap((p) => [`${nameOf.get(p.a)}|${nameOf.get(p.b)}`, `${nameOf.get(p.b)}|${nameOf.get(p.a)}`]));
+  for (const [a, b, p] of held) {
+    if (a.calls!.some((x) => b.calls!.some((y) => copiedNames.has(`${x}|${y}`)))) pairs.push(p);
   }
 
   const byId = new Map(pool.map((u) => [u.id, u]));
@@ -138,12 +147,14 @@ export async function duplicates(units: Unit[], edges: Edge[] = []): Promise<{ p
 }
 
 /**
- * Two short bodies under different names that each call an imported function the other does not: adapters to
- * different work (server actions, job handlers), not copies. A body under the same name is a re-implementation.
- * ponytail: a copy renamed together with its imported helpers is missed; compare the helpers if that shows up.
+ * Two short, branch-free bodies under different names that each call an imported function the other does not:
+ * adapters to different work (server actions, job handlers), not copies. A body under the same name is a
+ * re-implementation; a body with its own logic (if, loop, &&, ??) is code, not a pass-through.
+ * `duplicates` reports them again when their callees are copies of each other.
  */
 function adapters(a: Unit, b: Unit): boolean {
-  const short = a.lines <= LIMITS.adapterMaxLines && b.lines <= LIMITS.adapterMaxLines && a.name !== b.name;
+  const short = a.lines <= LIMITS.adapterMaxLines && b.lines <= LIMITS.adapterMaxLines && a.name !== b.name
+    && a.fp!.branches === 0 && b.fp!.branches === 0;
   return short && !!a.calls && !!b.calls && a.calls.some((c) => !b.calls!.includes(c)) && b.calls.some((c) => !a.calls!.includes(c));
 }
 
