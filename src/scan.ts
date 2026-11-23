@@ -1,7 +1,7 @@
 import { dirname, join, relative } from "node:path";
 import ts from "typescript";
-import { duplicates, hotspots, incoming, nameText, testFile, unused, wrappers, type Unit } from "./analyze";
-import { countIdentifiers, fingerprint, implicitUses } from "./fingerprint";
+import { duplicates, hotspots, incoming, LIMITS, nameText, testFile, unused, wrappers, type Unit } from "./analyze";
+import { countIdentifiers, declaredNames, externalCalls, fingerprint, implicitUses } from "./fingerprint";
 import { loadGraph, type Edge, type Sym } from "./graph";
 import { dbPath, open, vectorCache, writeScan } from "./store";
 
@@ -23,20 +23,22 @@ export async function scan(repo: string, opts: { embed: boolean }) {
   const churn = await fileChurn(repo);
   const namespaced = await namespaceTargets(repo, tracked);
   log(`namespace-imported files: ${namespaced.size}`);
-  const files = new Map<string, { lines: string[]; implicit: ReturnType<typeof implicitUses> } | null>();
+  const packageOf = await packageRoots(repo);
+  const files = new Map<string, { lines: string[]; implicit: ReturnType<typeof implicitUses>; declared?: Set<string> } | null>();
   const units: Unit[] = [];
   for (const s of symbols) {
     if (!files.has(s.file)) {
       const f = Bun.file(join(repo, s.file));
       const text = (await f.exists()) ? await f.text() : null;
-      files.set(s.file, text === null ? null : { lines: text.split("\n"), implicit: implicitUses(text) });
+      files.set(s.file, text === null ? null : { lines: text.split("\n"), implicit: implicitUses(text, s.file) });
     }
     const file = files.get(s.file);
-    const u: Unit = { ...s, lines: s.end - s.start + 1, churn: churn.get(s.file) ?? 0, test: testFile(s.file) };
+    const u: Unit = { ...s, lines: s.end - s.start + 1, churn: churn.get(s.file) ?? 0, test: testFile(s.file), pkg: packageOf(s.file) };
     if (file) {
       u.code = file.lines.slice(s.start - 1, s.end).join("\n");
       u.implicitUse = file.implicit(s.name, s.start) || (namespaced.has(s.file) && (s.exported || /^\s*export\b/.test(u.code)));
-      if (u.lines >= 3) u.fp = fingerprint(u.code, s.name);
+      if (u.lines >= 3) u.fp = fingerprint(u.code, s.name, s.file);
+      if (u.fp && u.lines <= LIMITS.adapterMaxLines) u.calls = externalCalls(u.code, (file.declared ??= declaredNames(file.lines.join("\n"), s.file)), s.file);
     }
     units.push(u);
   }
@@ -66,7 +68,7 @@ export async function scan(repo: string, opts: { embed: boolean }) {
     }
   }
   log("analysing");
-  const dup = await duplicates(units);
+  const dup = await duplicates(units, edges);
   log("duplicates done");
   const findings = [...dup.findings, ...unused(units, edges, names), ...hotspots(units, edges), ...wrappers(units)];
   for (const u of units) delete u.code;
@@ -152,6 +154,13 @@ export async function namespaceTargets(repo: string, files: Set<string>): Promis
   return out;
 }
 
+/** Maps a file to the folder of its nearest package.json ("" for the repo root). */
+async function packageRoots(repo: string): Promise<(file: string) => string> {
+  const roots = (await gitFiles(repo, ["package.json", "*/package.json"])).map((f) => dirname(f)).map((d) => (d === "." ? "" : d));
+  roots.sort((a, b) => b.length - a.length);
+  return (file) => roots.find((r) => r === "" || file.startsWith(`${r}/`)) ?? "";
+}
+
 const SOURCE_GLOBS = ["*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs"];
 /** Tracked JS/TS source files. */
 const sourceFiles = async (repo: string) => new Set(await gitFiles(repo, SOURCE_GLOBS));
@@ -168,7 +177,7 @@ async function nameCounts(repo: string, files: Set<string>): Promise<Map<string,
   const m = new Map<string, number>();
   for (const f of [...files].filter(countsAsUse)) {
     const file = Bun.file(join(repo, f));
-    if ((await file.exists()) && file.size < 2_000_000) countIdentifiers(await file.text(), m);
+    if ((await file.exists()) && file.size < 2_000_000) countIdentifiers(await file.text(), m, f);
   }
   return m;
 }

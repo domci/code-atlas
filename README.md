@@ -79,13 +79,20 @@ flowchart LR
 A first run on a real repo found a lot of noise. These rules removed it:
 
 - Data tables, config objects and label lists only count when copied exactly. Same shape with other values is not duplication.
-- Loosely similar code that chains into a big group (a~b, b~c, c~d, …) is reported once as a repeated pattern, at lower weight.
+- Loosely similar code that chains into a big group (a~b, b~c, c~d, …) is reported once as a repeated pattern (`duplicate-pattern`), at lower weight.
+- A function and the function it calls are never copies of each other (a wrapper looks like its target).
+- Short bodies (up to 15 lines) under different names that each call a different imported function are adapters, not copies: server actions, job handlers.
+- Copies in different packages (each folder with its own `package.json`) are `duplicate-cross-package`, at a third of the weight: removing them needs a shared package.
 - Framework entry points (Next.js `page`, `route`, `layout`, `GET`/`POST` handlers, config files) are never "unused".
 - Object members such as `{ onSave: () => … }` are called by a library, so they are skipped too.
+- Methods outside a class (object literal methods such as `{ async resolveKey() {} }`, interface members) are never "unused".
 - Also never "unused": default exports (imported under any name), interfaces merged into `declare global` or `declare module` (`Window`, `Locals`), exports of a file imported as a namespace outside tests (`import * as schema`, as Drizzle needs), and methods of a class that extends or implements something (React lifecycle, reporter hooks).
 - Names in Markdown, and in MDX under `docs/` or `plans/`, do not count as a use.
-- A wrapper is a function declaration whose body forwards its own parameters. Values built by a call (`z.object(…)`, `cache(…)`), object constants, type guards and route handlers are not wrappers.
-- Test files are left out of duplicates. Security hits in tests rank low.
+- A wrapper is a function declaration whose body forwards its own parameters. Values built by a call (`z.object(…)`, `cache(…)`), object constants, type guards, route handlers and named lookups (`TABLE.get(k)`, `SET.has(k)`, `RE.test(s)`) are not wrappers.
+- Hotspots count functions and methods only: an interface counts `?:` as branches, a config object is data.
+- Files are parsed by extension: a `.ts` file read as TSX turns a generic arrow `<T>(x) =>` into JSX and hides every name after it.
+- Test files are left out of duplicates. Security hits in tests are skipped, except committed secrets.
+- SARIF import skips a hit whose snippet proves it safe: every `${…}` of an HTML-template or RegExp rule is an escape call (`esc`, `escapeHtml`, `escapeRegExp`, `encodeURIComponent`, …) or a literal, or a dynamic method call goes through a well-known symbol (`x[Symbol.asyncIterator]()`). Several hits of one rule on one line are one finding. `atlas import` prints what it skipped and why.
 - Files ignored by git are skipped, even when the index contains them.
 
 ## Quick start
@@ -147,6 +154,8 @@ $ atlas debt --kind duplicate --limit 2
 | `duplicate-renamed` | The same code with renamed variables or other values. |
 | `duplicate-edited` | A copy with small edits (≥ 80% of 5-token runs shared). |
 | `duplicate-meaning` | Different code, same meaning (embedding cosine ≥ 0.95, or ≥ 0.88 when the names mean the same). |
+| `duplicate-pattern` | A chain of more than 8 loosely similar bodies: a repeated shape, rarely one thing to extract. |
+| `duplicate-cross-package` | A copy across packages (own `package.json`): needs a shared package to remove. |
 | `unused` | No calls, imports or references anywhere. Exported ones may be used by other packages; check before deleting. |
 | `hotspot` | Complex, changed often in the last 180 days, and used by a lot of code. |
 | `wrapper` | Only forwards its parameters to another call. |

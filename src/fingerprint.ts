@@ -17,6 +17,17 @@ export type Fingerprint = {
 };
 
 const K = ts.SyntaxKind;
+
+/**
+ * Parses by the file's extension: a `.ts` file read as TSX turns a generic arrow `<T>(x) => …` into JSX,
+ * and everything after it into text. Files without a TS/JS extension (Astro, Vue, MDX) are read as TSX.
+ */
+function parse(code: string, file = "x.tsx", parents = false): ts.SourceFile {
+  const ext = file.match(/\.([cm]?[jt]sx?)$/)?.[1] ?? "tsx";
+  const kind = ext.endsWith("tsx") ? ts.ScriptKind.TSX : ext.endsWith("jsx") ? ts.ScriptKind.JSX
+    : ext.endsWith("ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  return ts.createSourceFile(file, code, ts.ScriptTarget.Latest, parents, kind);
+}
 const LITERALS = new Set([
   K.StringLiteral, K.NumericLiteral, K.BigIntLiteral, K.NoSubstitutionTemplateLiteral,
   K.TemplateHead, K.TemplateMiddle, K.TemplateTail, K.RegularExpressionLiteral, K.JsxText,
@@ -40,7 +51,7 @@ function mix(h: number, i: number): number {
 
 // ponytail: token scan without a parse, so regex/template edge cases can mis-tokenise.
 // Copies mis-tokenise the same way, so duplicate checks still hold. Use the full AST if that changes.
-export function fingerprint(code: string, ownName: string): Fingerprint {
+export function fingerprint(code: string, ownName: string, file?: string): Fingerprint {
   const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.JSX, code);
   const raw: string[] = [];
   const shape: string[] = [];
@@ -69,7 +80,7 @@ export function fingerprint(code: string, ownName: string): Fingerprint {
     tokens: raw.length,
     data: !shape.some((t) => LOGIC.has(t)),
     branches,
-    wrapper: isWrapper(code),
+    wrapper: isWrapper(code, file),
   };
 }
 
@@ -90,8 +101,8 @@ export function bands(m: Uint32Array): string[] {
  * True when the declaration is itself a function whose body only forwards its own parameters to one call.
  * Values built by a call (`z.object(…)`, `cache(…)`) or holding functions (`{ a: (x) => f(x) }`) are not wrappers.
  */
-export function isWrapper(code: string): boolean {
-  const sf = ts.createSourceFile("x.tsx", code, ts.ScriptTarget.Latest, false, ts.ScriptKind.TSX);
+export function isWrapper(code: string, file?: string): boolean {
+  const sf = parse(code, file);
   const fn = ownFunction(sf.statements[0]);
   if (!fn?.body || fn.parameters.length === 0) return false;
   // A type guard (`x is T`) narrows types for its callers; it is not a plain forward.
@@ -105,6 +116,8 @@ export function isWrapper(code: string): boolean {
   } else expr = fn.body;
   if (expr && ts.isAwaitExpression(expr)) expr = expr.expression;
   if (!expr || !ts.isCallExpression(expr) || !isNamePath(expr.expression)) return false;
+  // `TABLE.get(k)`, `SET.has(k)`, `RE.test(s)`: a named lookup that hides its table, not a pass-through.
+  if (ts.isPropertyAccessExpression(expr.expression) && LOOKUPS.has(expr.expression.name.text)) return false;
   const params = fn.parameters.map((p) => p.name.getText(sf));
   const args = expr.arguments.map((a) => a.getText(sf));
   return args.length === params.length && args.every((a, i) => a === params[i]);
@@ -123,14 +136,14 @@ function ownFunction(st: ts.Statement | undefined): ts.FunctionLikeDeclaration |
  * Checks for code used without its name appearing: the file's default export (imported under any name)
  * and declarations inside `declare global` / `declare module` (interface merging: Window, Locals, ProvidedContext).
  */
-export function implicitUses(code: string): (name: string, line: number) => boolean {
+export function implicitUses(code: string, file?: string): (name: string, line: number) => boolean {
   const def = new Set<string>();
   for (const m of code.matchAll(/export\s+default\s+(?:abstract\s+)?(?:async\s+)?(?:function\s*\*?\s*|class\s+)?([A-Za-z_$][\w$]*)|export\s*\{[^}]*?\b([\w$]+)\s+as\s+default\b/g)) {
     def.add(m[1] ?? m[2]!);
   }
   const ambient: [number, number][] = [];
   if (/declare\s+(global|module|namespace)\b/.test(code)) {
-    const sf = ts.createSourceFile("x.tsx", code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const sf = parse(code, file, true);
     const line = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
     const visit = (n: ts.Node) => {
       if (ts.isModuleDeclaration(n) && n.modifiers?.some((m) => m.kind === K.DeclareKeyword)) ambient.push([line(n.getStart(sf)), line(n.end)]);
@@ -142,14 +155,41 @@ export function implicitUses(code: string): (name: string, line: number) => bool
 }
 
 /** Adds how often each identifier appears in `code` (comments, strings and JSX text excluded) to `into`. */
-export function countIdentifiers(code: string, into: Map<string, number>) {
-  const sf = ts.createSourceFile("x.tsx", code, ts.ScriptTarget.Latest, false, ts.ScriptKind.TSX);
+export function countIdentifiers(code: string, into: Map<string, number>, file?: string) {
+  const sf = parse(code, file);
   const visit = (n: ts.Node) => {
     if (ts.isIdentifier(n) || ts.isPrivateIdentifier(n)) into.set(n.text, (into.get(n.text) ?? 0) + 1);
     else ts.forEachChild(n, visit);
   };
   visit(sf);
 }
+
+/** Every name the file declares (functions, classes, variables, parameters), at any depth. Imports are not declarations. */
+export function declaredNames(code: string, file?: string): Set<string> {
+  const sf = parse(code, file);
+  const out = new Set<string>();
+  const visit = (n: ts.Node) => {
+    if ((ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n) || ts.isVariableDeclaration(n) || ts.isParameter(n)
+      || ts.isBindingElement(n) || ts.isFunctionExpression(n)) && n.name && ts.isIdentifier(n.name)) out.add(n.name.text);
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return out;
+}
+
+/** Names called as plain functions (`f(…)`, not `a.f(…)`) that `declared` does not hold: imported or global functions. */
+export function externalCalls(code: string, declared: Set<string>, file?: string): string[] {
+  const sf = parse(code, file);
+  const out = new Set<string>();
+  const visit = (n: ts.Node) => {
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && !declared.has(n.expression.text)) out.add(n.expression.text);
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return [...out];
+}
+
+const LOOKUPS = new Set(["get", "has", "test", "exec", "includes", "match"]);
 
 /** `foo` or `a.b.c`: a plain name, not a call on a literal, a `new` object or another call. */
 function isNamePath(e: ts.Expression): boolean {

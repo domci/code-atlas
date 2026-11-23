@@ -23,7 +23,8 @@ All output is JSON. Run inside the repo or pass --repo <path>.
                                    (head defaults to this checkout)
   atlas debt [--kind k] [--path p] [--min n] [--limit n]
                                    ranked findings (--limit 0 = all); kinds: duplicate-exact, duplicate-renamed,
-                                   duplicate-edited, duplicate-meaning, unused, hotspot, wrapper,
+                                   duplicate-edited, duplicate-meaning, duplicate-pattern, duplicate-cross-package,
+                                   unused, hotspot, wrapper,
                                    plus imported ones (security, knip-*)
   atlas show <findingId>           one finding with all details
   atlas symbol <name>              where a name is defined, its numbers and its findings

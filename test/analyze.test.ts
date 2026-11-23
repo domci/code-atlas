@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { dot, duplicates, hotspots, pairsAbove, unused, wrappers, type Unit } from "../src/analyze";
-import { fingerprint, implicitUses } from "../src/fingerprint";
+import { countIdentifiers, externalCalls, fingerprint, implicitUses } from "../src/fingerprint";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -78,7 +78,7 @@ test("wrapper flags bodies that only forward their parameters", async () => {
   expect(wrappers([w, notW, onLiteral]).map((f) => f.ids[0])).toEqual([w.id]);
 });
 
-test("wrapper ignores values built by a call, object constants, type guards and route handlers", async () => {
+test("wrapper ignores values built by a call, object constants, type guards, route handlers and table lookups", async () => {
   const c = (code: string, name: string) => unit(code, { name, kind: "Const" });
   const found = wrappers([
     c("const schema = z.string().refine((p) => known.has(p));", "schema"),
@@ -86,6 +86,8 @@ test("wrapper ignores values built by a call, object constants, type guards and 
     c("const OPTIONS = {\n  parse: (s) => Number(s),\n};", "OPTIONS"),
     unit("function isFeature(key: string): key is Feature {\n  return valid.has(key);\n}", { name: "isFeature" }),
     unit("export async function GET(request) {\n  return handler(request);\n}", { name: "GET" }),
+    unit("function isSlug(t) {\n  return SLUG_RE.test(t);\n}", { name: "isSlug" }),
+    unit("function profileOf(name) {\n  return profiles.get(name);\n}", { name: "profileOf" }),
     unit("function fwd(a) {\n  return other(a);\n}", { name: "fwd" }),
   ]);
   expect(found.map((f) => f.title)).toEqual(["fwd only forwards to another call"]);
@@ -156,6 +158,7 @@ test("a long chain of loosely similar bodies is one low-weight pattern, not copi
     unit(`function load${i}(id) {\n  const row = db.get(id);\n${"  log(row, id);\n".repeat(i)}  if (!row) throw new Error("no");\n  return { ...row, kind: ${i} };\n}\n`, { codeVec: v }));
   const [f] = (await duplicates(loads)).findings;
   expect(f?.title).toContain("repeated pattern");
+  expect(f!.kind).toBe("duplicate-pattern");
   expect(f!.score).toBeLessThan(50);
 });
 
@@ -182,4 +185,62 @@ test("pairsAbove split over workers finds exactly the pairs a plain loop finds",
   for (let x = 0; x < got.length; x += 3) keys.push(`${got[x]},${got[x + 1]}`);
   expect(want.length).toBeGreaterThan(100);
   expect(keys.sort()).toEqual(want.sort());
+});
+
+test("a function and the function it calls are not copies of each other", async () => {
+  const a = unit(body("sumA"));
+  const b = unit(body("sumB"));
+  expect((await duplicates([a, b], [{ src: a.id, dst: b.id, type: "CALLS" }])).findings).toEqual([]);
+});
+
+test("short adapters that each call another imported function are not copies; a renamed local still is", async () => {
+  const action = (name: string, callee: string, local = "scope") => `export async function ${name}(id: string, input: unknown): Promise<Result> {
+  const { ${local}, rights } = await requireScope(id);
+  return ${callee}(getDb(), ${local}, rights, id, input);
+}`;
+  const declared = new Set(["requireScope"]);
+  const u = (name: string, callee: string, local?: string) => {
+    const code = action(name, callee, local);
+    return unit(code, { name, calls: externalCalls(code, declared) });
+  };
+  expect(await kinds([u("editAction", "editRows"), u("pickAction", "pickRate")])).toEqual([]);
+  expect(await kinds([u("editAction", "editRows"), u("editAgain", "editRows", "tenant")])).toEqual(["duplicate-renamed"]);
+  // The same function written again with other helpers is still a copy.
+  const v = Float32Array.from([1, 0]);
+  const days = (name: string, step: string, check: string) => unit(`export function ${name}(from: string, count: number) {
+  let day = from;
+  for (let left = count; left > 0;) {
+    day = ${step}(day, 1);
+    if (${check}(day)) left -= 1;
+  }
+  return day;
+}`, { name, codeVec: v, calls: [step, check] });
+  expect(await kinds([days("addWorkingDays", "addDays", "isWorkday"), days("addWorkingDays", "nextDay", "workingDay")])).toEqual(["duplicate-renamed"]);
+});
+
+test("copies in different packages are their own, lower-ranked kind", async () => {
+  const [inside] = (await duplicates([unit(body("sumA"), { pkg: "apps/a" }), unit(body("sumB"), { pkg: "apps/a" })])).findings;
+  const [across] = (await duplicates([unit(body("sumA"), { pkg: "apps/a" }), unit(body("sumB"), { pkg: "apps/b" })])).findings;
+  expect(inside!.kind).toBe("duplicate-exact");
+  expect(across!.kind).toBe("duplicate-cross-package");
+  expect(across!.score).toBeLessThan(inside!.score / 2);
+});
+
+test("hotspots count functions and methods, not interfaces or config objects", async () => {
+  const iface = unit("interface Opts {\n  a?: string;\n  b?: string;\n  c?: string;\n  d?: string;\n  e?: string;\n}", { name: "Opts", kind: "Interface", churn: 9 });
+  expect(hotspots([iface], [])).toEqual([]);
+});
+
+test("a .ts file is read as TypeScript: a generic arrow does not hide the names after it", () => {
+  const code = "const slice = <T>(rows: T[]) => rows.slice(0);\nconst view = (x: number) => x;\nexport const all = [1].map(view);";
+  const m = new Map<string, number>();
+  countIdentifiers(code, m, "src/a.ts");
+  expect(m.get("view")).toBe(2);
+});
+
+test("unused skips methods of object literals and interfaces, not of plain classes", async () => {
+  const objMethod = unit("async resolveKey({ id }) {\n  return read(id);\n}", { name: "resolveKey", kind: "Method", file: "src/o.ts", start: 3, end: 5 });
+  const plain = unit("class Plain {\n  helper() {\n    return 1;\n  }\n}", { name: "Plain", kind: "Class", file: "src/p.ts", start: 1, end: 5 });
+  const dead = unit("helper() {\n  return 1;\n}", { name: "helper", kind: "Method", file: "src/p.ts", start: 2, end: 4 });
+  expect(unused([objMethod, plain, dead], [], new Map([["Plain", 2]])).map((f) => f.ids[0])).toEqual([dead.id]);
 });
