@@ -161,8 +161,10 @@ switch (cmd) {
     mkdirSync(dir, { recursive: true });
     const files = {
       // One row per member, so a group of 8 copies lists all 8 places.
-      "findings.csv": `SELECT f.id AS finding, f.kind, f.score, f.title, coalesce(s.file, f.file) AS file,
-          coalesce(s.start_line, f.line) AS line, s.name AS symbol, f.source
+      // Imported hits (SARIF, knip) keep their own line; the symbol only names the code it sits in.
+      "findings.csv": `SELECT f.id AS finding, f.kind, f.score, f.title,
+          CASE WHEN f.source = 'atlas' THEN coalesce(s.file, f.file) ELSE f.file END AS file,
+          CASE WHEN f.source = 'atlas' THEN coalesce(s.start_line, f.line) ELSE f.line END AS line, s.name AS symbol, f.source
         FROM findings f LEFT JOIN json_each(f.ids) m LEFT JOIN symbols s ON s.id = m.value
         ORDER BY f.score DESC, f.id, file, line`,
       "symbols.csv": `SELECT s.kind, s.name, s.file, s.start_line, s.end_line, s.lines, s.exported, s.test,
