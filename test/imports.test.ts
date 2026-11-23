@@ -37,3 +37,43 @@ test("knip paths are prefixed with --base, and a re-import replaces the old one"
     ["knip:apps/x", "knip-exports", "apps/x/src/a.ts"],
   ]);
 });
+
+const sarifOf = (hits: { rule: string; uri: string; line: number; snippet?: string }[]) => ({ runs: [{ tool: { driver: { name: "opengrep", rules: [] } },
+  results: hits.map((h) => ({ ruleId: `r.javascript.lang.security.${h.rule}`, message: { text: h.rule },
+    locations: [{ physicalLocation: { artifactLocation: { uri: h.uri }, region: { startLine: h.line, snippet: { text: h.snippet ?? "" } } } }] })) }] });
+
+test("several hits of one rule on one line are one finding", () => {
+  const d = db();
+  const out = importReport(d, "/repo", "sarif", sarifOf([1, 2, 3].map(() => ({ rule: "html-in-template-string", uri: "src/a.ts", line: 12 }))));
+  expect([out.imported, rows(d).length]).toEqual([1, 1]);
+});
+
+test("security hits in test files are skipped, except committed secrets", () => {
+  const d = db();
+  importReport(d, "/repo", "sarif", sarifOf([
+    { rule: "audit.unsafe-dynamic-method", uri: "src/a.test.ts", line: 3 },
+    { rule: "secrets.detected-jwt-token", uri: "src/a.test.ts", line: 4 },
+  ]));
+  expect(rows(d).map((r) => r.file)).toEqual(["src/a.test.ts"]);
+  expect(d.query<{ title: string }, []>("SELECT title FROM findings").get()!.title).toContain("detected-jwt-token");
+});
+
+test("an HTML template or RegExp whose every interpolation is escaped is skipped; one raw value keeps it", () => {
+  const d = db();
+  const out = importReport(d, "/repo", "sarif", sarifOf([
+    { rule: "html-in-template-string", uri: "src/a.ts", line: 1, snippet: "`<p>${esc(name)}</p><b>${ok ? esc(a) : \"\"}</b>`" },
+    { rule: "audit.detect-non-literal-regexp", uri: "src/a.ts", line: 2, snippet: "new RegExp(`^${escapeRegExp(word)}$`)" },
+    { rule: "html-in-template-string", uri: "src/a.ts", line: 3, snippet: "`<p>${esc(name)}</p><b>${title}</b>`" },
+  ]));
+  expect(rows(d).length).toBe(1);
+  expect(out.skipped).toEqual({ "every interpolation escaped": 2 });
+});
+
+test("a dynamic method call through a well-known symbol is skipped", () => {
+  const d = db();
+  importReport(d, "/repo", "sarif", sarifOf([
+    { rule: "audit.unsafe-dynamic-method", uri: "src/a.ts", line: 1, snippet: "const it = lines[Symbol.asyncIterator]();" },
+    { rule: "audit.unsafe-dynamic-method", uri: "src/a.ts", line: 2, snippet: "HANDLERS[kind](payload)" },
+  ]));
+  expect(rows(d).length).toBe(1);
+});
